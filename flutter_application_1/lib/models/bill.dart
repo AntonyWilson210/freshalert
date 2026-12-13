@@ -94,8 +94,8 @@ class Bill {
     List<BillItem> parsedItems = [];
     if (rawItems is List) {
       parsedItems = rawItems
-          .where((item) => item is Map<String, dynamic>)
-          .map((item) => BillItem.fromMap(item as Map<String, dynamic>))
+          .whereType<Map<String, dynamic>>()
+          .map((item) => BillItem.fromMap(item))
           .toList();
     }
 
