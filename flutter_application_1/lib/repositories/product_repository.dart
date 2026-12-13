@@ -7,6 +7,11 @@ class ProductRepository {
   ProductRepository({FirebaseFirestore? firestore})
       : _firestore = firestore ?? FirebaseFirestore.instance;
 
+  /// Alias for getProduct as requested by Step 7 requirements
+  Future<Product?> findByBarcode(String barcode) async {
+    return getProduct(barcode);
+  }
+
   /// Query products/{barcode} directly by document ID first,
   /// with a fallback query where('barcode', isEqualTo: barcode)
   /// so both seeded products and legacy scanner-added products are found

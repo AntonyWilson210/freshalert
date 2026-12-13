@@ -1,9 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter_application_1/state/auth_state.dart';
 import 'package:flutter_application_1/state/inventory_state.dart';
+import 'package:flutter_application_1/state/scan_state.dart';
 import 'package:flutter_application_1/models/inventory_item.dart';
 import 'package:flutter_application_1/utils/expiry_calculator.dart';
+import 'package:flutter_application_1/ui/billing/billing_screen.dart';
+import 'package:flutter_application_1/ui/scanner/scanner_screen.dart';
 
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -14,6 +18,7 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   final TextEditingController _searchController = TextEditingController();
+  bool _alertBannerDismissed = false;
 
   @override
   void dispose() {
@@ -144,6 +149,67 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  Widget _buildExpiryAlertBanner(InventoryState inventoryState) {
+    final expiring = inventoryState.expiringSoonCount;
+    final expired = inventoryState.expiredCount;
+    final isActive = inventoryState.expiryAlertsOnly;
+
+    final parts = <String>[];
+    if (expired > 0) parts.add('$expired expired');
+    if (expiring > 0) parts.add('$expiring expiring soon');
+    final message = parts.join(' · ');
+
+    final accent = expired > 0 ? Colors.red.shade700 : Colors.orange.shade800;
+    final background = expired > 0 ? Colors.red.shade50 : Colors.orange.shade50;
+    final foreground = isActive ? Colors.white : accent;
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 12, 12, 0),
+      child: Material(
+        color: isActive ? accent : background,
+        borderRadius: BorderRadius.circular(12),
+        child: InkWell(
+          borderRadius: BorderRadius.circular(12),
+          onTap: () => inventoryState.toggleExpiryAlertsFilter(),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Icon(Icons.notifications_active, color: foreground),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    isActive
+                        ? 'Showing expiring & expired items — tap to clear'
+                        : '$message — tap to review',
+                    style: TextStyle(
+                      color: foreground,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  icon: Icon(
+                    Icons.close,
+                    size: 18,
+                    color: isActive ? Colors.white70 : accent,
+                  ),
+                  tooltip: 'Dismiss',
+                  onPressed: () {
+                    if (inventoryState.expiryAlertsOnly) {
+                      inventoryState.toggleExpiryAlertsFilter();
+                    }
+                    setState(() => _alertBannerDismissed = true);
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final authState = context.watch<AuthState>();
@@ -167,6 +233,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ? const Center(child: CircularProgressIndicator())
           : Column(
               children: [
+                if (!_alertBannerDismissed &&
+                    (inventoryState.expiringSoonCount > 0 ||
+                        inventoryState.expiredCount > 0))
+                  _buildExpiryAlertBanner(inventoryState),
+
                 // Summary Cards
                 Padding(
                   padding: const EdgeInsets.all(12.0),
@@ -282,6 +353,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                             final status = ExpiryCalculator.getStatus(item.expiryDate);
                             final color = _getStatusColor(status);
                             final statusLabel = _getStatusLabel(status, item.expiryDate);
+                            final isOutOfStock = item.quantity == 0;
+                            final isLowStock = item.quantity > 0 && item.quantity <= 2;
 
                             return Card(
                               elevation: 2,
@@ -302,7 +375,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                     const SizedBox(height: 4),
                                     Text('Barcode: ${item.barcode}', style: const TextStyle(fontSize: 12)),
                                     const SizedBox(height: 4),
-                                    Row(
+                                    Wrap(
+                                      spacing: 6,
+                                      runSpacing: 4,
                                       children: [
                                         Container(
                                           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
@@ -315,6 +390,36 @@ class _DashboardScreenState extends State<DashboardScreen> {
                                             style: TextStyle(color: color, fontWeight: FontWeight.bold, fontSize: 11),
                                           ),
                                         ),
+                                        if (isOutOfStock || isLowStock)
+                                          Container(
+                                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                            decoration: BoxDecoration(
+                                              color: (isOutOfStock ? Colors.red : Colors.orange)
+                                                  .withValues(alpha: 0.15),
+                                              borderRadius: BorderRadius.circular(6),
+                                            ),
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                Icon(
+                                                  isOutOfStock
+                                                      ? Icons.remove_shopping_cart
+                                                      : Icons.inventory_2_outlined,
+                                                  size: 12,
+                                                  color: isOutOfStock ? Colors.red : Colors.orange.shade800,
+                                                ),
+                                                const SizedBox(width: 4),
+                                                Text(
+                                                  isOutOfStock ? 'Out of Stock' : 'Low Stock',
+                                                  style: TextStyle(
+                                                    color: isOutOfStock ? Colors.red : Colors.orange.shade800,
+                                                    fontWeight: FontWeight.bold,
+                                                    fontSize: 11,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
                                       ],
                                     ),
                                   ],
@@ -360,8 +465,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
               ElevatedButton.icon(
                 onPressed: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Barcode Scanner integration (Step 7) ready!')),
+                  Navigator.push(
+                    context,
+                    MaterialPageRoute(
+                      builder: (context) => ScannerScreen(
+                        uid: uid,
+                        scanState: context.read<ScanState>(),
+                      ),
+                    ),
                   );
                 },
                 icon: const Icon(Icons.qr_code_scanner),
@@ -370,8 +481,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
               ),
               ElevatedButton.icon(
                 onPressed: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Billing / Checkout workflow (Step 8) ready!')),
+                  final uid = FirebaseAuth.instance.currentUser?.uid ?? '';
+                  Navigator.of(context).push(
+                    MaterialPageRoute(builder: (_) => BillingScreen(uid: uid)),
                   );
                 },
                 icon: const Icon(Icons.point_of_sale),
