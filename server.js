@@ -16,7 +16,7 @@ const certPath = "/Users/antonywilsons/localhost-cert.pem";
 const keyPath = "/Users/antonywilsons/localhost-key.pem";
 
 const startServer = (server, protocol) => {
-  server.listen(PORT, async () => {
+  server.listen(PORT, "127.0.0.1", async () => {
     const url = `${protocol}://localhost:${PORT}/scanner.html`;
     console.log(`✅ ${protocol.toUpperCase()} Server running at ${url}`);
     console.log("🔁 Auto-reload active — edit your files to see updates!");
