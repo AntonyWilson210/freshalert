@@ -2,7 +2,9 @@ class InventoryItem {
   final String id;
   final String barcode;
   final String name;
+  final String category;
   final int quantity;
+  final double unitPrice;
   final DateTime addedDate;
   final DateTime? expiryDate;
   final DateTime createdAt;
@@ -11,7 +13,9 @@ class InventoryItem {
     required this.id,
     required this.barcode,
     required this.name,
+    this.category = '',
     required this.quantity,
+    this.unitPrice = 0,
     required this.addedDate,
     this.expiryDate,
     required this.createdAt,
@@ -21,7 +25,8 @@ class InventoryItem {
     if (value == null) return null;
     if (value is DateTime) return value;
     try {
-      if (value.runtimeType.toString() == 'Timestamp' || value.toString().contains('Timestamp')) {
+      if (value.runtimeType.toString() == 'Timestamp' ||
+          value.toString().contains('Timestamp')) {
         return (value as dynamic).toDate();
       }
     } catch (_) {}
@@ -36,7 +41,12 @@ class InventoryItem {
       id: docId ?? map['id']?.toString() ?? '',
       barcode: map['barcode']?.toString() ?? '',
       name: map['name']?.toString() ?? '',
+      category: map['category']?.toString() ?? '',
       quantity: (map['quantity'] as num?)?.toInt() ?? 0,
+      unitPrice:
+          (map['unitPrice'] as num?)?.toDouble() ??
+          (map['price'] as num?)?.toDouble() ??
+          0,
       addedDate: _parseDate(map['addedDate']) ?? DateTime.now(),
       expiryDate: _parseDate(map['expiryDate']),
       createdAt: parsedCreatedAt ?? DateTime.now(),
@@ -48,7 +58,9 @@ class InventoryItem {
       'id': id,
       'barcode': barcode,
       'name': name,
+      'category': category,
       'quantity': quantity,
+      'unitPrice': unitPrice,
       'addedDate': addedDate.toIso8601String(),
       'expiryDate': expiryDate?.toIso8601String(),
       'createdAt': createdAt.toIso8601String(),
@@ -59,7 +71,9 @@ class InventoryItem {
     String? id,
     String? barcode,
     String? name,
+    String? category,
     int? quantity,
+    double? unitPrice,
     DateTime? addedDate,
     DateTime? expiryDate,
     DateTime? createdAt,
@@ -68,7 +82,9 @@ class InventoryItem {
       id: id ?? this.id,
       barcode: barcode ?? this.barcode,
       name: name ?? this.name,
+      category: category ?? this.category,
       quantity: quantity ?? this.quantity,
+      unitPrice: unitPrice ?? this.unitPrice,
       addedDate: addedDate ?? this.addedDate,
       expiryDate: expiryDate ?? this.expiryDate,
       createdAt: createdAt ?? this.createdAt,
@@ -82,7 +98,9 @@ class InventoryItem {
         other.id == id &&
         other.barcode == barcode &&
         other.name == name &&
+        other.category == category &&
         other.quantity == quantity &&
+        other.unitPrice == unitPrice &&
         other.addedDate == addedDate &&
         other.expiryDate == expiryDate &&
         other.createdAt == createdAt;
@@ -90,6 +108,16 @@ class InventoryItem {
 
   @override
   int get hashCode {
-    return Object.hash(id, barcode, name, quantity, addedDate, expiryDate, createdAt);
+    return Object.hash(
+      id,
+      barcode,
+      name,
+      category,
+      quantity,
+      unitPrice,
+      addedDate,
+      expiryDate,
+      createdAt,
+    );
   }
 }

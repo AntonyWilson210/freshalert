@@ -5,6 +5,7 @@ class Product {
   final String brand;
   final double price;
   final int? expiryDays;
+  final String imageUrl;
 
   const Product({
     required this.barcode,
@@ -13,6 +14,7 @@ class Product {
     required this.brand,
     required this.price,
     this.expiryDays,
+    this.imageUrl = '',
   });
 
   factory Product.fromMap(Map<String, dynamic> map) {
@@ -23,6 +25,7 @@ class Product {
       brand: map['brand']?.toString() ?? '',
       price: (map['price'] as num?)?.toDouble() ?? 0.0,
       expiryDays: map['expiryDays'] as int?,
+      imageUrl: map['imageUrl']?.toString() ?? '',
     );
   }
 
@@ -34,6 +37,7 @@ class Product {
       'brand': brand,
       'price': price,
       'expiryDays': expiryDays,
+      if (imageUrl.isNotEmpty) 'imageUrl': imageUrl,
     };
   }
 
@@ -44,6 +48,7 @@ class Product {
     String? brand,
     double? price,
     int? expiryDays,
+    String? imageUrl,
   }) {
     return Product(
       barcode: barcode ?? this.barcode,
@@ -52,6 +57,7 @@ class Product {
       brand: brand ?? this.brand,
       price: price ?? this.price,
       expiryDays: expiryDays ?? this.expiryDays,
+      imageUrl: imageUrl ?? this.imageUrl,
     );
   }
 
@@ -64,11 +70,20 @@ class Product {
         other.category == category &&
         other.brand == brand &&
         other.price == price &&
-        other.expiryDays == expiryDays;
+        other.expiryDays == expiryDays &&
+        other.imageUrl == imageUrl;
   }
 
   @override
   int get hashCode {
-    return Object.hash(barcode, name, category, brand, price, expiryDays);
+    return Object.hash(
+      barcode,
+      name,
+      category,
+      brand,
+      price,
+      expiryDays,
+      imageUrl,
+    );
   }
 }

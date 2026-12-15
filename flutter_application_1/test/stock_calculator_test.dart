@@ -78,10 +78,7 @@ void main() {
 
   group('StockCalculator totals', () {
     test('computes line totals, item count, and grand total', () {
-      final cart = [
-        _sold('a', 2, price: 50),
-        _sold('b', 3, price: 10.5),
-      ];
+      final cart = [_sold('a', 2, price: 50), _sold('b', 3, price: 10.5)];
 
       expect(cart[0].lineTotal, 100);
       expect(cart[1].lineTotal, 31.5);

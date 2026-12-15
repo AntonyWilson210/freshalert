@@ -14,7 +14,7 @@ class BillRepository {
   final FirebaseFirestore _firestore;
 
   BillRepository({FirebaseFirestore? firestore})
-      : _firestore = firestore ?? FirebaseFirestore.instance;
+    : _firestore = firestore ?? FirebaseFirestore.instance;
 
   CollectionReference<Map<String, dynamic>> _itemsCollection(String uid) {
     return _firestore.collection('items').doc(uid).collection('items');
@@ -58,8 +58,10 @@ class BillRepository {
     }
 
     final billRef = _billsCollection(uid).doc();
-    final totalAmount =
-        items.fold<double>(0.0, (acc, item) => acc + item.lineTotal);
+    final totalAmount = items.fold<double>(
+      0.0,
+      (acc, item) => acc + item.lineTotal,
+    );
     final bill = BillRecord(
       id: billRef.id,
       userId: uid,
@@ -72,7 +74,9 @@ class BillRepository {
     final names = <String, String>{};
     for (final item in items) {
       if (item.itemId.isEmpty) {
-        throw CheckoutException('"${item.productName}" is missing its item id.');
+        throw CheckoutException(
+          '"${item.productName}" is missing its item id.',
+        );
       }
       if (item.quantity <= 0) {
         throw CheckoutException('Invalid quantity for "${item.productName}".');

@@ -6,11 +6,9 @@ class AuthService {
   final FirebaseAuth _firebaseAuth;
   final FirebaseFirestore _firestore;
 
-  AuthService({
-    FirebaseAuth? firebaseAuth,
-    FirebaseFirestore? firestore,
-  })  : _firebaseAuth = firebaseAuth ?? FirebaseAuth.instance,
-        _firestore = firestore ?? FirebaseFirestore.instance;
+  AuthService({FirebaseAuth? firebaseAuth, FirebaseFirestore? firestore})
+    : _firebaseAuth = firebaseAuth ?? FirebaseAuth.instance,
+      _firestore = firestore ?? FirebaseFirestore.instance;
 
   User? get currentUser => _firebaseAuth.currentUser;
 
@@ -60,7 +58,11 @@ class AuthService {
     return credential;
   }
 
-  Future<void> ensureUserProfileExists(User user, {String name = '', String shopName = ''}) async {
+  Future<void> ensureUserProfileExists(
+    User user, {
+    String name = '',
+    String shopName = '',
+  }) async {
     final docRef = _firestore.collection('users').doc(user.uid);
     final docSnap = await docRef.get();
 

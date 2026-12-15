@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -5,15 +7,24 @@ import 'package:provider/provider.dart';
 import 'package:flutter_application_1/models/bill_record.dart';
 import 'package:flutter_application_1/models/inventory_item.dart';
 import 'package:flutter_application_1/repositories/product_repository.dart';
+import 'package:flutter_application_1/services/remote_scan_bridge.dart';
 import 'package:flutter_application_1/state/inventory_state.dart';
 import 'package:flutter_application_1/state/scan_state.dart';
 import 'package:flutter_application_1/ui/scanner/scanner_screen.dart';
+import 'package:flutter_application_1/ui/theme/app_theme.dart';
 import 'package:flutter_application_1/utils/expiry_calculator.dart';
 import 'package:flutter_application_1/utils/fefo_selector.dart';
 import 'package:flutter_application_1/utils/stock_calculator.dart';
 
 import 'bill_history_sheet.dart';
 
+/// Point-of-sale workspace.
+///
+/// Desktop (`width >= 800`) is a fixed two-pane layout with explicit height
+/// bounds: a `flex: 5` catalogue pane (scan hero, instant search, quick-tap
+/// product grid) and a `flex: 4` live receipt pane. Mobile is one clean,
+/// scrollable `ListView`. This avoids the classic blank-screen crash caused by
+/// an `Expanded`/unbounded list nested in a `SingleChildScrollView`.
 class BillingScreen extends StatefulWidget {
   final String uid;
 
@@ -38,17 +49,43 @@ class _CartLine {
 }
 
 class _BillingScreenState extends State<BillingScreen> {
-  final ProductRepository _productRepository = ProductRepository();
+  static const double _desktopBreakpoint = 800;
+  static const double _contentMaxWidth = 1120;
+
   final Map<String, double> _priceCache = {};
   final List<_CartLine> _cart = [];
+  final TextEditingController _searchController = TextEditingController();
+  ProductRepository? _productRepository;
 
+  final RemoteScanBridge _remoteBridge = RemoteScanBridge();
+  StreamSubscription<RemoteScanEvent?>? _remoteScanSub;
+
+  String _searchQuery = '';
   bool _isProcessing = false;
   bool _isAdding = false;
 
+  ProductRepository get _products => _productRepository ??= ProductRepository();
+
+  @override
+  void initState() {
+    super.initState();
+    _remoteScanSub = _remoteBridge.watchScans(widget.uid).listen(
+      _onRemoteScan,
+      onError: (Object error) {
+        debugPrint('BILLING: remote scan listener error: $error');
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _remoteScanSub?.cancel();
+    _searchController.dispose();
+    super.dispose();
+  }
+
   Map<String, int> get _reserved {
-    return {
-      for (final line in _cart) line.batch.id: line.quantity,
-    };
+    return {for (final line in _cart) line.batch.id: line.quantity};
   }
 
   List<BillItem> get _billItems {
@@ -74,7 +111,7 @@ class _BillingScreenState extends State<BillingScreen> {
 
     double price = 0;
     try {
-      final product = await _productRepository.findByBarcode(barcode);
+      final product = await _products.findByBarcode(barcode);
       price = product?.price ?? 0;
     } catch (_) {
       price = 0;
@@ -93,6 +130,48 @@ class _BillingScreenState extends State<BillingScreen> {
       barcode: barcode,
       reserved: _reserved,
     );
+  }
+
+  /// The cart row for a product barcode, if it is already on the bill.
+  _CartLine? _findCartLineByBarcode(String barcode) {
+    final target = barcode.trim();
+    for (final line in _cart) {
+      if (line.batch.barcode.trim() == target) return line;
+    }
+    return null;
+  }
+
+  /// Subtle "item added" confirmation for rapid POS scanning.
+  Future<void> _playAddFeedback() async {
+    try {
+      await SystemSound.play(SystemSoundType.click);
+    } catch (_) {
+      // Not supported on every platform/browser.
+    }
+    try {
+      await HapticFeedback.selectionClick();
+    } catch (_) {
+      // Not supported on every platform/browser.
+    }
+  }
+
+  /// Every sellable item in stock, filtered by the instant-search query.
+  List<InventoryItem> _quickProducts(InventoryState state) {
+    final query = _searchQuery.trim().toLowerCase();
+    final items = state.items.where((item) {
+      final remaining = item.quantity - (_reserved[item.id] ?? 0);
+      if (remaining <= 0) return false;
+      if (ExpiryCalculator.getStatus(item.expiryDate) == ExpiryStatus.expired) {
+        return false;
+      }
+      if (query.isEmpty) return true;
+      return item.name.toLowerCase().contains(query) ||
+          item.barcode.toLowerCase().contains(query) ||
+          item.category.toLowerCase().contains(query);
+    }).toList();
+
+    items.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+    return items;
   }
 
   Future<void> _openScanner() async {
@@ -120,13 +199,50 @@ class _BillingScreenState extends State<BillingScreen> {
     final trimmed = barcode.trim();
     if (trimmed.isEmpty) return;
 
+    // Rapid-scan fast path: if this product is already on the bill and its
+    // FEFO batch still has stock, bump the quantity immediately instead of
+    // creating a duplicate row or doing a catalogue/network round-trip.
+    final existing = _findCartLineByBarcode(trimmed);
+    if (existing != null && existing.quantity < existing.batch.quantity) {
+      await _addBatch(existing.batch);
+      return;
+    }
+
     final batch = _pickFefoBatch(trimmed);
     if (batch == null) {
-      _showMessage('Barcode $trimmed not found in stock', isError: true);
+      _showMessage(
+        existing != null
+            ? 'All available ${existing.batch.name} stock is already on the bill.'
+            : 'Barcode $trimmed not found in stock',
+        isError: true,
+      );
       return;
     }
 
     await _addBatch(batch);
+  }
+
+  void _onRemoteScan(RemoteScanEvent? event) {
+    if (event == null || !mounted) return;
+    final barcode = event.barcode.trim();
+    if (barcode.isEmpty) return;
+    unawaited(_handleRemoteScan(barcode));
+  }
+
+  /// A barcode arrived from a paired phone "scanner gun": send it through the
+  /// regular FEFO cart path and confirm with a subtle toast.
+  Future<void> _handleRemoteScan(String barcode) async {
+    final name = _productNameFor(barcode);
+    await _handleBarcode(barcode);
+    if (mounted) _showMessage('Scanned from phone: $name');
+  }
+
+  String _productNameFor(String barcode) {
+    final target = barcode.trim();
+    for (final item in context.read<InventoryState>().items) {
+      if (item.barcode.trim() == target) return item.name;
+    }
+    return target;
   }
 
   Future<void> _addBatch(InventoryItem batch) async {
@@ -134,9 +250,7 @@ class _BillingScreenState extends State<BillingScreen> {
 
     setState(() => _isAdding = true);
     try {
-      final price = await _resolvePrice(batch.barcode);
-      if (!mounted) return;
-
+      // Same inventory batch already on the bill -> increment that row.
       _CartLine? existing;
       for (final line in _cart) {
         if (line.batch.id == batch.id) {
@@ -155,22 +269,30 @@ class _BillingScreenState extends State<BillingScreen> {
           return;
         }
         setState(() => line.quantity += 1);
-      } else {
-        final alreadyInOtherBatch = _cart.any(
-          (line) => line.batch.barcode == batch.barcode,
-        );
-        setState(() {
-          _cart.add(
-            _CartLine(batch: batch, quantity: 1, unitPrice: price),
-          );
-        });
-        if (alreadyInOtherBatch) {
-          _showMessage('Adding from next FEFO batch: ${batch.name}');
-        }
+        await _playAddFeedback();
+        _showMessage('Added +1 ${batch.name}');
+        return;
       }
 
-      await HapticFeedback.lightImpact();
-      _showMessage('Added +1 ${batch.name}');
+      // Tier 1: the batch's own stored price, otherwise the shared catalogue.
+      final price = batch.unitPrice > 0
+          ? batch.unitPrice
+          : await _resolvePrice(batch.barcode);
+      if (!mounted) return;
+
+      final alreadyInOtherBatch = _cart.any(
+        (line) => line.batch.barcode == batch.barcode,
+      );
+      setState(() {
+        _cart.add(_CartLine(batch: batch, quantity: 1, unitPrice: price));
+      });
+
+      await _playAddFeedback();
+      _showMessage(
+        alreadyInOtherBatch
+            ? 'Added +1 ${batch.name} from the next FEFO batch'
+            : 'Added +1 ${batch.name}',
+      );
     } finally {
       if (mounted) setState(() => _isAdding = false);
     }
@@ -216,7 +338,7 @@ class _BillingScreenState extends State<BillingScreen> {
           keyboardType: const TextInputType.numberWithOptions(decimal: true),
           decoration: const InputDecoration(
             labelText: 'Unit price (₹)',
-            border: OutlineInputBorder(),
+            prefixIcon: Icon(Icons.currency_rupee_rounded, size: 18),
           ),
         ),
         actions: [
@@ -224,7 +346,7 @@ class _BillingScreenState extends State<BillingScreen> {
             onPressed: () => Navigator.pop(dialogContext),
             child: const Text('Cancel'),
           ),
-          ElevatedButton(
+          FilledButton(
             onPressed: () {
               final value = double.tryParse(controller.text.trim());
               Navigator.pop(dialogContext, value);
@@ -270,10 +392,7 @@ class _BillingScreenState extends State<BillingScreen> {
 
     setState(() => _isProcessing = true);
     final inventoryState = context.read<InventoryState>();
-    final bill = await inventoryState.processCheckout(
-      widget.uid,
-      _billItems,
-    );
+    final bill = await inventoryState.processCheckout(widget.uid, _billItems);
 
     if (!mounted) return;
 
@@ -309,79 +428,161 @@ class _BillingScreenState extends State<BillingScreen> {
     messenger.showSnackBar(
       SnackBar(
         content: Text(message),
-        duration: const Duration(milliseconds: 1400),
-        backgroundColor: isError ? Colors.red.shade700 : null,
+        duration: const Duration(milliseconds: 1500),
+        backgroundColor: isError ? AppColors.crimson : null,
       ),
     );
   }
 
   @override
   Widget build(BuildContext context) {
+    final inventoryState = context.watch<InventoryState>();
     final cartCount = StockCalculator.itemCount(_billItems);
+    final cartTotal = StockCalculator.total(_billItems);
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('New Bill / Checkout'),
+        title: const Text('POS Billing'),
         actions: [
           IconButton(
-            tooltip: 'Recent Bills',
+            tooltip: 'Recent bills',
             onPressed: _openHistory,
-            icon: const Icon(Icons.receipt_long),
+            icon: const Icon(Icons.receipt_long_rounded),
           ),
+          const SizedBox(width: 8),
         ],
       ),
       body: SafeArea(
+        top: false,
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final wide = constraints.maxWidth >= 900;
+            final isDesktop = constraints.maxWidth >= _desktopBreakpoint;
 
-            final left = Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                FilledButton.icon(
-                  onPressed: (_isProcessing || _isAdding) ? null : _openScanner,
-                  icon: const Icon(Icons.qr_code_scanner),
-                  label: const Text('Scan Product Barcode'),
-                  style: FilledButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(vertical: 16),
-                    textStyle: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
+            if (isDesktop) {
+              // The Scaffold body already gives this LayoutBuilder a finite
+              // height. Passing that bound explicitly to the Row means every
+              // inner Expanded/GridView/ListView gets a bounded constraint, so
+              // the body can never collapse to zero height on desktop Chrome.
+              return Padding(
+                padding: const EdgeInsets.fromLTRB(20, 20, 20, 8),
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      maxWidth: _contentMaxWidth,
+                      maxHeight: constraints.maxHeight,
+                    ),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Expanded(
+                          flex: 5,
+                          child: _buildCataloguePane(inventoryState),
+                        ),
+                        const SizedBox(width: 18),
+                        Expanded(
+                          flex: 4,
+                          child: _buildReceiptPane(cartCount, cartTotal),
+                        ),
+                      ],
                     ),
                   ),
                 ),
-                const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: OutlinedButton.icon(
-                        onPressed: _openInventoryPicker,
-                        icon: const Icon(Icons.search),
-                        label: const Text('Pick from Inventory'),
-                      ),
-                    ),
-                    if (_cart.isNotEmpty) ...[
-                      const SizedBox(width: 8),
-                      TextButton.icon(
-                        onPressed: () => setState(_cart.clear),
-                        icon: const Icon(Icons.delete_sweep_outlined),
-                        label: const Text('Clear'),
-                      ),
-                    ],
-                  ],
-                ),
-              ],
-            );
+              );
+            }
 
-            final cartList = _cart.isEmpty
+            return _buildMobileBody(inventoryState, cartCount, cartTotal);
+          },
+        ),
+      ),
+      bottomNavigationBar: _SummaryBar(
+        itemCount: cartCount,
+        total: cartTotal,
+        isProcessing: _isProcessing,
+        enabled: _cart.isNotEmpty && !_isProcessing && !_isAdding,
+        onCheckout: _completeSale,
+      ),
+    );
+  }
+
+  Widget _buildCataloguePane(InventoryState inventoryState) {
+    final products = _quickProducts(inventoryState);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _ScanHero(onScan: _openScanner, onPick: _openInventoryPicker),
+        const SizedBox(height: 14),
+        _SearchField(
+          controller: _searchController,
+          onChanged: (value) => setState(() => _searchQuery = value),
+          onSubmitted: (value) => _handleBarcode(value),
+          onClear: () {
+            _searchController.clear();
+            setState(() => _searchQuery = '');
+          },
+        ),
+        const SizedBox(height: 14),
+        _SectionLabel(
+          title: 'Quick add',
+          trailing: '${products.length} in stock',
+        ),
+        const SizedBox(height: 10),
+        Expanded(
+          child: products.isEmpty
+              ? const _EmptyProducts()
+              : GridView.builder(
+                  padding: const EdgeInsets.only(bottom: 12),
+                  gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                    maxCrossAxisExtent: 260,
+                    mainAxisExtent: 148,
+                    mainAxisSpacing: 12,
+                    crossAxisSpacing: 12,
+                  ),
+                  itemCount: products.length,
+                  itemBuilder: (context, index) {
+                    final item = products[index];
+                    final remaining = item.quantity - (_reserved[item.id] ?? 0);
+                    return _QuickProductCard(
+                      item: item,
+                      remaining: remaining,
+                      price: item.unitPrice > 0
+                          ? item.unitPrice
+                          : _priceCache[item.barcode],
+                      onTap: () => _addBatch(item),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildReceiptPane(int cartCount, double cartTotal) {
+    return Container(
+      decoration: BoxDecoration(
+        color: AppColors.card,
+        borderRadius: BorderRadius.circular(AppRadii.lg),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _ReceiptHeader(
+            cartCount: cartCount,
+            cartTotal: cartTotal,
+            onClear: _cart.isEmpty ? null : () => setState(_cart.clear),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: _cart.isEmpty
                 ? const _EmptyCart()
                 : ListView.separated(
-                    padding: const EdgeInsets.only(top: 4, bottom: 12),
+                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
                     itemCount: _cart.length,
-                    separatorBuilder: (_, __) => const SizedBox(height: 10),
+                    separatorBuilder: (_, __) => const Divider(height: 22),
                     itemBuilder: (context, index) {
                       final line = _cart[index];
-                      return _CartTile(
+                      return _CartLineTile(
                         line: line,
                         onIncrement: () => _increment(line),
                         onDecrement: () => _decrement(line),
@@ -389,68 +590,565 @@ class _BillingScreenState extends State<BillingScreen> {
                         onEditPrice: () => _editPrice(line),
                       );
                     },
-                  );
+                  ),
+          ),
+          const Divider(height: 1),
+          _TotalsFooter(cartCount: cartCount, cartTotal: cartTotal),
+        ],
+      ),
+    );
+  }
 
-            if (wide) {
-              return Padding(
-                padding: const EdgeInsets.all(16),
-                child: Row(
+  Widget _buildMobileBody(
+    InventoryState inventoryState,
+    int cartCount,
+    double cartTotal,
+  ) {
+    final products = _quickProducts(inventoryState);
+
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 16, 16, 20),
+      children: [
+        _ScanHero(onScan: _openScanner, onPick: _openInventoryPicker),
+        const SizedBox(height: 14),
+        _SearchField(
+          controller: _searchController,
+          onChanged: (value) => setState(() => _searchQuery = value),
+          onSubmitted: (value) => _handleBarcode(value),
+          onClear: () {
+            _searchController.clear();
+            setState(() => _searchQuery = '');
+          },
+        ),
+        const SizedBox(height: 16),
+        _SectionLabel(
+          title: 'Quick add',
+          trailing: '${products.length} in stock',
+        ),
+        const SizedBox(height: 10),
+        if (products.isEmpty)
+          const _EmptyProducts()
+        else
+          GridView.builder(
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 240,
+              mainAxisExtent: 148,
+              mainAxisSpacing: 10,
+              crossAxisSpacing: 10,
+            ),
+            itemCount: products.length,
+            itemBuilder: (context, index) {
+              final item = products[index];
+              final remaining = item.quantity - (_reserved[item.id] ?? 0);
+              return _QuickProductCard(
+                item: item,
+                remaining: remaining,
+                price: item.unitPrice > 0
+                    ? item.unitPrice
+                    : _priceCache[item.barcode],
+                onTap: () => _addBatch(item),
+              );
+            },
+          ),
+        const SizedBox(height: 20),
+        Container(
+          decoration: BoxDecoration(
+            color: AppColors.card,
+            borderRadius: BorderRadius.circular(AppRadii.lg),
+            border: Border.all(color: AppColors.border),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _ReceiptHeader(
+                cartCount: cartCount,
+                cartTotal: cartTotal,
+                onClear: _cart.isEmpty ? null : () => setState(_cart.clear),
+              ),
+              const Divider(height: 1),
+              if (_cart.isEmpty)
+                const SizedBox(height: 200, child: _EmptyCart())
+              else
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+                  child: Column(
+                    children: [
+                      for (var i = 0; i < _cart.length; i++) ...[
+                        if (i > 0) const Divider(height: 22),
+                        _CartLineTile(
+                          line: _cart[i],
+                          onIncrement: () => _increment(_cart[i]),
+                          onDecrement: () => _decrement(_cart[i]),
+                          onRemove: () => _removeLine(_cart[i]),
+                          onEditPrice: () => _editPrice(_cart[i]),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+              const Divider(height: 1),
+              _TotalsFooter(cartCount: cartCount, cartTotal: cartTotal),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Catalogue widgets
+// ---------------------------------------------------------------------------
+
+class _ScanHero extends StatelessWidget {
+  final VoidCallback onScan;
+  final VoidCallback onPick;
+
+  const _ScanHero({required this.onScan, required this.onPick});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        gradient: const LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [AppColors.primaryWash, AppColors.card],
+        ),
+        borderRadius: BorderRadius.circular(AppRadii.lg),
+        border: Border.all(color: AppColors.primarySoft),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [AppColors.primary, AppColors.primaryStrong],
+                  ),
+                  borderRadius: BorderRadius.circular(AppRadii.md),
+                ),
+                child: const Icon(
+                  Icons.qr_code_scanner_rounded,
+                  color: Colors.white,
+                  size: 22,
+                ),
+              ),
+              const SizedBox(width: 12),
+              const Expanded(
+                child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    SizedBox(width: 420, child: left),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            'Cart ($cartCount)',
-                            style: const TextStyle(
-                              fontSize: 18,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const SizedBox(height: 8),
-                          Expanded(child: cartList),
-                        ],
+                    Text(
+                      'Add products to the bill',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.ink,
+                        letterSpacing: -0.1,
                       ),
+                    ),
+                    SizedBox(height: 2),
+                    Text(
+                      'Scan a barcode, search, or pick from stock.',
+                      style: TextStyle(fontSize: 12.5, color: AppColors.muted),
                     ),
                   ],
                 ),
-              );
-            }
+              ),
+            ],
+          ),
+          const SizedBox(height: 14),
+          FilledButton.icon(
+            onPressed: onScan,
+            icon: const Icon(Icons.qr_code_scanner_rounded, size: 20),
+            label: const Text('Scan Product Barcode'),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size.fromHeight(50),
+              textStyle: const TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: onPick,
+            icon: const Icon(Icons.inventory_2_outlined, size: 18),
+            label: const Text('Pick from Inventory'),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size.fromHeight(44),
+              backgroundColor: AppColors.card,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
 
-            return SingleChildScrollView(
-              padding: const EdgeInsets.all(12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
+class _SearchField extends StatelessWidget {
+  final TextEditingController controller;
+  final ValueChanged<String> onChanged;
+  final ValueChanged<String> onSubmitted;
+  final VoidCallback onClear;
+
+  const _SearchField({
+    required this.controller,
+    required this.onChanged,
+    required this.onSubmitted,
+    required this.onClear,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return TextField(
+      controller: controller,
+      onChanged: onChanged,
+      onSubmitted: onSubmitted,
+      textInputAction: TextInputAction.search,
+      decoration: InputDecoration(
+        hintText: 'Search products or scan/enter a barcode…',
+        prefixIcon: const Icon(Icons.search_rounded),
+        suffixIcon: controller.text.isEmpty
+            ? null
+            : IconButton(
+                tooltip: 'Clear search',
+                onPressed: onClear,
+                icon: const Icon(Icons.close_rounded, size: 18),
+              ),
+      ),
+    );
+  }
+}
+
+class _SectionLabel extends StatelessWidget {
+  final String title;
+  final String? trailing;
+
+  const _SectionLabel({required this.title, this.trailing});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Text(
+          title,
+          style: const TextStyle(
+            fontSize: 13,
+            fontWeight: FontWeight.w700,
+            letterSpacing: 0.2,
+            color: AppColors.ink,
+          ),
+        ),
+        const Spacer(),
+        if (trailing != null)
+          Text(
+            trailing!,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: AppColors.muted,
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _QuickProductCard extends StatelessWidget {
+  final InventoryItem item;
+  final int remaining;
+  final double? price;
+  final VoidCallback onTap;
+
+  const _QuickProductCard({
+    required this.item,
+    required this.remaining,
+    required this.price,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isLow = remaining <= 2;
+    final accent = isLow ? AppColors.amber : AppColors.primary;
+    final metadata = item.category.trim().isNotEmpty
+        ? '${item.category} • ${item.barcode}'
+        : item.barcode;
+
+    return Material(
+      color: AppColors.card,
+      borderRadius: BorderRadius.circular(AppRadii.md),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppRadii.md),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppRadii.md),
+            border: Border.all(color: AppColors.border),
+          ),
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
                 children: [
-                  left,
-                  const SizedBox(height: 12),
-                  Text(
-                    'Cart ($cartCount)',
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.bold,
+                  Container(
+                    width: 34,
+                    height: 34,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(AppRadii.sm),
+                    ),
+                    child: Icon(
+                      Icons.inventory_2_rounded,
+                      size: 18,
+                      color: accent,
                     ),
                   ),
-                  const SizedBox(height: 4),
-                  SizedBox(
-                    height: MediaQuery.sizeOf(context).height * 0.36,
-                    child: cartList,
+                  const Spacer(),
+                  Container(
+                    width: 28,
+                    height: 28,
+                    decoration: BoxDecoration(
+                      color: AppColors.primary,
+                      borderRadius: BorderRadius.circular(AppRadii.sm),
+                    ),
+                    child: const Icon(
+                      Icons.add_rounded,
+                      size: 18,
+                      color: Colors.white,
+                    ),
                   ),
                 ],
               ),
-            );
-          },
+              const SizedBox(height: 8),
+              Text(
+                item.name,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  height: 1.2,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.ink,
+                ),
+              ),
+              const SizedBox(height: 3),
+              Text(
+                metadata,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 11,
+                  color: AppColors.muted,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+              const Spacer(),
+              Row(
+                children: [
+                  Expanded(
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: accent.withValues(alpha: 0.1),
+                        borderRadius: BorderRadius.circular(AppRadii.pill),
+                      ),
+                      child: Text(
+                        isLow ? '$remaining left' : '$remaining in stock',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w700,
+                          color: accent,
+                          fontFeatures: tabularFigures,
+                        ),
+                      ),
+                    ),
+                  ),
+                  if (price != null) ...[
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        '₹${price!.toStringAsFixed(2)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: tabularNumberStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                          color: AppColors.ink,
+                        ),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ],
+          ),
         ),
       ),
-      bottomNavigationBar: _SummaryBar(
-        itemCount: cartCount,
-        total: StockCalculator.total(_billItems),
-        isProcessing: _isProcessing,
-        enabled: _cart.isNotEmpty && !_isProcessing && !_isAdding,
-        onCheckout: _completeSale,
+    );
+  }
+}
+
+class _EmptyProducts extends StatelessWidget {
+  const _EmptyProducts();
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      height: 130,
+      decoration: BoxDecoration(
+        color: AppColors.slateWash,
+        borderRadius: BorderRadius.circular(AppRadii.md),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: const Center(
+        child: Padding(
+          padding: EdgeInsets.all(16),
+          child: Text(
+            'No sellable stock matches. Scan a barcode or clear the search.',
+            textAlign: TextAlign.center,
+            style: TextStyle(color: AppColors.muted, fontSize: 12.5),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Receipt widgets
+// ---------------------------------------------------------------------------
+
+class _ReceiptHeader extends StatelessWidget {
+  final int cartCount;
+  final double cartTotal;
+  final VoidCallback? onClear;
+
+  const _ReceiptHeader({
+    required this.cartCount,
+    required this.cartTotal,
+    required this.onClear,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 12, 12),
+      child: Row(
+        children: [
+          const Icon(
+            Icons.receipt_long_rounded,
+            size: 18,
+            color: AppColors.primary,
+          ),
+          const SizedBox(width: 8),
+          const Text(
+            'Current bill',
+            style: TextStyle(fontSize: 15.5, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+            decoration: BoxDecoration(
+              color: AppColors.primarySoft,
+              borderRadius: BorderRadius.circular(AppRadii.pill),
+            ),
+            child: Text(
+              '$cartCount',
+              style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                color: AppColors.primaryStrong,
+                fontFeatures: tabularFigures,
+              ),
+            ),
+          ),
+          const Spacer(),
+          if (onClear != null)
+            IconButton(
+              tooltip: 'Clear cart',
+              visualDensity: VisualDensity.compact,
+              onPressed: onClear,
+              icon: const Icon(
+                Icons.delete_sweep_outlined,
+                size: 20,
+                color: AppColors.crimson,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TotalsFooter extends StatelessWidget {
+  final int cartCount;
+  final double cartTotal;
+
+  const _TotalsFooter({required this.cartCount, required this.cartTotal});
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 14),
+      child: Column(
+        children: [
+          Row(
+            children: [
+              const Text(
+                'Items',
+                style: TextStyle(fontSize: 12.5, color: AppColors.muted),
+              ),
+              const Spacer(),
+              Text(
+                '$cartCount',
+                style: tabularNumberStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.muted,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              const Text(
+                'Total',
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.ink,
+                ),
+              ),
+              const Spacer(),
+              Text(
+                '₹${cartTotal.toStringAsFixed(2)}',
+                style: tabularNumberStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.primaryStrong,
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
@@ -461,18 +1159,35 @@ class _EmptyCart extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return const Center(
+    return Center(
       child: Padding(
-        padding: EdgeInsets.all(24),
+        padding: const EdgeInsets.all(24),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.shopping_cart_outlined, size: 52, color: Colors.grey),
-            SizedBox(height: 8),
-            Text(
-              'Scan a barcode or pick an item to start a bill.',
+            Container(
+              width: 64,
+              height: 64,
+              decoration: const BoxDecoration(
+                color: AppColors.slateWash,
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.shopping_cart_outlined,
+                size: 30,
+                color: AppColors.faint,
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Your bill is empty',
+              style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Scan a barcode or tap a product to start.',
               textAlign: TextAlign.center,
-              style: TextStyle(color: Colors.grey),
+              style: TextStyle(fontSize: 12.5, color: AppColors.muted),
             ),
           ],
         ),
@@ -481,14 +1196,14 @@ class _EmptyCart extends StatelessWidget {
   }
 }
 
-class _CartTile extends StatelessWidget {
+class _CartLineTile extends StatelessWidget {
   final _CartLine line;
   final VoidCallback onIncrement;
   final VoidCallback onDecrement;
   final VoidCallback onRemove;
   final VoidCallback onEditPrice;
 
-  const _CartTile({
+  const _CartLineTile({
     required this.line,
     required this.onIncrement,
     required this.onDecrement,
@@ -500,145 +1215,138 @@ class _CartTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final expiry = line.batch.expiryDate;
     final status = ExpiryCalculator.getStatus(expiry);
-    final statusColor = switch (status) {
-      ExpiryStatus.expired => Colors.red,
-      ExpiryStatus.expiringSoon => Colors.orange,
-      ExpiryStatus.safe => Colors.green,
-      ExpiryStatus.noExpiry => Colors.grey,
-    };
+    final statusColor = _statusColor(status);
 
-    return Card(
-      margin: EdgeInsets.zero,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
-        child: Column(
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        line.batch.name,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.bold,
-                          fontSize: 15,
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Text(
-                        line.batch.barcode,
-                        style: const TextStyle(
-                          fontSize: 11,
-                          color: Colors.grey,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Remove',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: onRemove,
-                  icon: const Icon(Icons.close, size: 18),
-                ),
-              ],
+            Container(
+              width: 38,
+              height: 38,
+              decoration: BoxDecoration(
+                color: AppColors.primaryWash,
+                borderRadius: BorderRadius.circular(AppRadii.sm),
+              ),
+              child: const Icon(
+                Icons.inventory_2_rounded,
+                size: 18,
+                color: AppColors.primary,
+              ),
             ),
-            const SizedBox(height: 4),
-            Row(
-              children: [
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(
-                      color: statusColor.withValues(alpha: 0.5),
-                    ),
-                  ),
-                  child: Text(
-                    expiry == null
-                        ? 'No expiry'
-                        : 'Exp ${_formatDate(expiry)}',
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w600,
-                      color: statusColor,
-                    ),
-                  ),
-                ),
-                const Spacer(),
-                InkWell(
-                  onTap: onEditPrice,
-                  borderRadius: BorderRadius.circular(6),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 4,
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          '₹${line.unitPrice.toStringAsFixed(2)}',
-                          style: const TextStyle(fontWeight: FontWeight.w600),
-                        ),
-                        const SizedBox(width: 2),
-                        const Icon(Icons.edit, size: 13, color: Colors.grey),
-                      ],
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 6),
-            Row(
-              children: [
-                _StepperButton(
-                  icon: Icons.remove,
-                  onTap: onDecrement,
-                ),
-                Container(
-                  width: 40,
-                  alignment: Alignment.center,
-                  child: Text(
-                    '${line.quantity}',
+            const SizedBox(width: 10),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    line.batch.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      fontWeight: FontWeight.bold,
-                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 14,
                     ),
                   ),
-                ),
-                _StepperButton(
-                  icon: Icons.add,
-                  enabled: line.quantity < line.batch.quantity,
-                  onTap: onIncrement,
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    '${line.batch.quantity} in batch',
-                    style: const TextStyle(fontSize: 11, color: Colors.grey),
+                  const SizedBox(height: 2),
+                  Text(
+                    line.batch.barcode,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 11,
+                      color: AppColors.muted,
+                    ),
                   ),
-                ),
-                Text(
-                  '₹${line.lineTotal.toStringAsFixed(2)}',
-                  style: const TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 15,
-                  ),
-                ),
-              ],
+                ],
+              ),
+            ),
+            IconButton(
+              tooltip: 'Remove line',
+              visualDensity: VisualDensity.compact,
+              onPressed: onRemove,
+              icon: const Icon(
+                Icons.close_rounded,
+                size: 18,
+                color: AppColors.faint,
+              ),
             ),
           ],
         ),
-      ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(
+                color: statusColor.withValues(alpha: 0.1),
+                borderRadius: BorderRadius.circular(AppRadii.pill),
+              ),
+              child: Text(
+                expiry == null ? 'No expiry' : 'Exp ${_formatDate(expiry)}',
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w700,
+                  color: statusColor,
+                ),
+              ),
+            ),
+            const Spacer(),
+            InkWell(
+              onTap: onEditPrice,
+              borderRadius: BorderRadius.circular(AppRadii.sm),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      '₹${line.unitPrice.toStringAsFixed(2)}',
+                      style: tabularNumberStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.muted,
+                      ),
+                    ),
+                    const SizedBox(width: 3),
+                    const Icon(
+                      Icons.edit_rounded,
+                      size: 12,
+                      color: AppColors.faint,
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            _StepperButton(icon: Icons.remove_rounded, onTap: onDecrement),
+            SizedBox(
+              width: 40,
+              child: Text(
+                '${line.quantity}',
+                textAlign: TextAlign.center,
+                style: tabularNumberStyle(fontSize: 15),
+              ),
+            ),
+            _StepperButton(
+              icon: Icons.add_rounded,
+              enabled: line.quantity < line.batch.quantity,
+              onTap: onIncrement,
+            ),
+            const Spacer(),
+            Text(
+              '₹${line.lineTotal.toStringAsFixed(2)}',
+              style: tabularNumberStyle(fontSize: 15),
+            ),
+          ],
+        ),
+      ],
     );
   }
 }
@@ -656,10 +1364,22 @@ class _StepperButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return IconButton.filledTonal(
-      visualDensity: VisualDensity.compact,
-      onPressed: enabled ? onTap : null,
-      icon: Icon(icon, size: 18),
+    return Material(
+      color: enabled ? AppColors.primarySoft : AppColors.slateWash,
+      borderRadius: BorderRadius.circular(AppRadii.sm),
+      child: InkWell(
+        onTap: enabled ? onTap : null,
+        borderRadius: BorderRadius.circular(AppRadii.sm),
+        child: SizedBox(
+          width: 34,
+          height: 34,
+          child: Icon(
+            icon,
+            size: 18,
+            color: enabled ? AppColors.primaryStrong : AppColors.faint,
+          ),
+        ),
+      ),
     );
   }
 }
@@ -682,63 +1402,80 @@ class _SummaryBar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Material(
-      elevation: 10,
-      child: SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(16, 10, 16, 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Row(
-                children: [
-                  Text(
-                    '$itemCount items',
-                    style: const TextStyle(color: Colors.grey),
-                  ),
-                  const Spacer(),
-                  const Text('Total '),
-                  Text(
-                    '₹${total.toStringAsFixed(2)}',
-                    style: const TextStyle(
-                      fontSize: 20,
-                      fontWeight: FontWeight.bold,
-                      color: Colors.green,
-                    ),
-                  ),
-                ],
-              ),
-              const SizedBox(height: 8),
-              SizedBox(
-                width: double.infinity,
-                child: FilledButton.icon(
-                  onPressed: enabled ? onCheckout : null,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: Colors.green.shade700,
-                    padding: const EdgeInsets.symmetric(vertical: 14),
-                  ),
-                  icon: isProcessing
-                      ? const SizedBox(
-                          width: 18,
-                          height: 18,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 2,
-                            color: Colors.white,
+      color: AppColors.card,
+      elevation: 0,
+      child: Container(
+        decoration: const BoxDecoration(
+          border: Border(top: BorderSide(color: AppColors.border)),
+        ),
+        child: SafeArea(
+          top: false,
+          child: Align(
+            alignment: Alignment.center,
+            heightFactor: 1,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1120),
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                child: Row(
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          '$itemCount ${itemCount == 1 ? 'item' : 'items'}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.muted,
+                            fontWeight: FontWeight.w500,
                           ),
-                        )
-                      : const Icon(Icons.check_circle_outline),
-                  label: Text(
-                    isProcessing
-                        ? 'Processing...'
-                        : 'Complete Sale & Deduct Stock',
-                    style: const TextStyle(
-                      fontSize: 15,
-                      fontWeight: FontWeight.bold,
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          '₹${total.toStringAsFixed(2)}',
+                          style: tabularNumberStyle(
+                            fontSize: 22,
+                            fontWeight: FontWeight.w800,
+                            color: AppColors.primaryStrong,
+                          ),
+                        ),
+                      ],
                     ),
-                  ),
+                    const SizedBox(width: 16),
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: enabled ? onCheckout : null,
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size.fromHeight(50),
+                          textStyle: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        icon: isProcessing
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: Colors.white,
+                                ),
+                              )
+                            : const Icon(Icons.check_circle_outline_rounded),
+                        label: Text(
+                          isProcessing
+                              ? 'Processing…'
+                              : 'Complete sale & deduct stock',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ],
+            ),
           ),
         ),
       ),
@@ -746,14 +1483,15 @@ class _SummaryBar extends StatelessWidget {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Inventory picker + receipt sheets
+// ---------------------------------------------------------------------------
+
 class _InventoryPickerSheet extends StatefulWidget {
   final List<InventoryItem> items;
   final Map<String, int> reserved;
 
-  const _InventoryPickerSheet({
-    required this.items,
-    required this.reserved,
-  });
+  const _InventoryPickerSheet({required this.items, required this.reserved});
 
   @override
   State<_InventoryPickerSheet> createState() => _InventoryPickerSheetState();
@@ -775,61 +1513,57 @@ class _InventoryPickerSheetState extends State<_InventoryPickerSheet> {
     final filtered = query.isEmpty
         ? available
         : available
-            .where(
-              (item) =>
-                  item.name.toLowerCase().contains(query) ||
-                  item.barcode.toLowerCase().contains(query),
-            )
-            .toList();
+              .where(
+                (item) =>
+                    item.name.toLowerCase().contains(query) ||
+                    item.barcode.toLowerCase().contains(query) ||
+                    item.category.toLowerCase().contains(query),
+              )
+              .toList();
 
     return SizedBox(
-      height: MediaQuery.sizeOf(context).height * 0.78,
+      height: MediaQuery.sizeOf(context).height * 0.8,
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            padding: const EdgeInsets.fromLTRB(20, 16, 12, 8),
             child: Row(
               children: [
                 const Expanded(
                   child: Text(
-                    'Pick from Inventory',
-                    style: TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold,
-                    ),
+                    'Pick from inventory',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700),
                   ),
                 ),
                 IconButton(
                   onPressed: () => Navigator.pop(context),
-                  icon: const Icon(Icons.close),
+                  icon: const Icon(Icons.close_rounded),
                 ),
               ],
             ),
           ),
           Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: TextField(
               autofocus: true,
               onChanged: (value) => setState(() => _query = value),
               decoration: const InputDecoration(
-                hintText: 'Search by name or barcode...',
-                prefixIcon: Icon(Icons.search),
-                border: OutlineInputBorder(),
-                isDense: true,
+                hintText: 'Search by name, category or barcode…',
+                prefixIcon: Icon(Icons.search_rounded),
               ),
             ),
           ),
-          const SizedBox(height: 8),
+          const Divider(height: 1),
           Expanded(
             child: filtered.isEmpty
                 ? const Center(
                     child: Text(
                       'No sellable stock matches.',
-                      style: TextStyle(color: Colors.grey),
+                      style: TextStyle(color: AppColors.muted),
                     ),
                   )
                 : ListView.separated(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
                     itemCount: filtered.length,
                     separatorBuilder: (_, __) => const Divider(height: 1),
                     itemBuilder: (context, index) {
@@ -837,13 +1571,37 @@ class _InventoryPickerSheetState extends State<_InventoryPickerSheet> {
                       final remaining =
                           item.quantity - (widget.reserved[item.id] ?? 0);
                       return ListTile(
-                        title: Text(item.name),
-                        subtitle: Text(
-                          '$item.barcode • $remaining available'
-                          '${item.expiryDate == null ? '' : ' • exp ${_formatDate(item.expiryDate!)}'}',
-                          style: const TextStyle(fontSize: 12),
+                        contentPadding: EdgeInsets.zero,
+                        leading: Container(
+                          width: 38,
+                          height: 38,
+                          decoration: BoxDecoration(
+                            color: AppColors.primaryWash,
+                            borderRadius: BorderRadius.circular(AppRadii.sm),
+                          ),
+                          child: const Icon(
+                            Icons.inventory_2_rounded,
+                            size: 18,
+                            color: AppColors.primary,
+                          ),
                         ),
-                        trailing: const Icon(Icons.add_circle_outline),
+                        title: Text(
+                          item.name,
+                          style: const TextStyle(fontWeight: FontWeight.w600),
+                        ),
+                        subtitle: Text(
+                          '${item.category.isEmpty ? 'General' : item.category}'
+                          ' • $remaining available'
+                          '${item.expiryDate == null ? '' : ' • exp ${_formatDate(item.expiryDate!)}'}',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: AppColors.muted,
+                          ),
+                        ),
+                        trailing: const Icon(
+                          Icons.add_circle_outline_rounded,
+                          color: AppColors.primary,
+                        ),
                         onTap: () => Navigator.pop(context, item),
                       );
                     },
@@ -868,28 +1626,43 @@ class _ReceiptSheet extends StatelessWidget {
 
     return SingleChildScrollView(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+        padding: const EdgeInsets.fromLTRB(20, 20, 20, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            const Icon(Icons.check_circle, color: Colors.green, size: 52),
-            const SizedBox(height: 6),
+            Container(
+              width: 60,
+              height: 60,
+              alignment: Alignment.center,
+              decoration: const BoxDecoration(
+                color: AppColors.successSoft,
+                shape: BoxShape.circle,
+              ),
+              child: const Icon(
+                Icons.check_rounded,
+                color: AppColors.success,
+                size: 32,
+              ),
+            ),
+            const SizedBox(height: 12),
             const Text(
-              'Sale Complete',
+              'Sale complete',
               textAlign: TextAlign.center,
-              style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold),
+              style: TextStyle(fontSize: 20, fontWeight: FontWeight.w800),
             ),
             const SizedBox(height: 4),
             Text(
               'Bill #$shortId • ${_formatTimestamp(bill.createdAt)}',
               textAlign: TextAlign.center,
-              style: const TextStyle(fontSize: 12, color: Colors.grey),
+              style: const TextStyle(fontSize: 12, color: AppColors.muted),
             ),
-            const Divider(height: 24),
+            const SizedBox(height: 16),
+            const Divider(height: 1),
+            const SizedBox(height: 12),
             for (final item in bill.items)
               Padding(
-                padding: const EdgeInsets.only(bottom: 8),
+                padding: const EdgeInsets.only(bottom: 10),
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -899,13 +1672,17 @@ class _ReceiptSheet extends StatelessWidget {
                         children: [
                           Text(
                             item.productName,
-                            style: const TextStyle(fontWeight: FontWeight.w600),
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 13.5,
+                            ),
                           ),
                           Text(
                             '${item.quantity} × ₹${item.unitPrice.toStringAsFixed(2)}',
                             style: const TextStyle(
-                              fontSize: 12,
-                              color: Colors.grey,
+                              fontSize: 11.5,
+                              color: AppColors.muted,
+                              fontFeatures: tabularFigures,
                             ),
                           ),
                         ],
@@ -913,7 +1690,7 @@ class _ReceiptSheet extends StatelessWidget {
                     ),
                     Text(
                       '₹${item.lineTotal.toStringAsFixed(2)}',
-                      style: const TextStyle(fontWeight: FontWeight.w600),
+                      style: tabularNumberStyle(fontSize: 13),
                     ),
                   ],
                 ),
@@ -923,26 +1700,31 @@ class _ReceiptSheet extends StatelessWidget {
               children: [
                 Text(
                   '${bill.itemCount} items',
-                  style: const TextStyle(color: Colors.grey),
+                  style: const TextStyle(
+                    color: AppColors.muted,
+                    fontSize: 12.5,
+                  ),
                 ),
                 const Spacer(),
-                const Text('Total '),
+                const Text(
+                  'Total ',
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600),
+                ),
                 Text(
                   '₹${bill.totalAmount.toStringAsFixed(2)}',
-                  style: const TextStyle(
+                  style: tabularNumberStyle(
                     fontSize: 20,
-                    fontWeight: FontWeight.bold,
-                    color: Colors.green,
+                    fontWeight: FontWeight.w800,
+                    color: AppColors.primaryStrong,
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 16),
+            const SizedBox(height: 18),
             FilledButton(
               onPressed: () => Navigator.pop(context),
               style: FilledButton.styleFrom(
-                backgroundColor: Colors.green.shade700,
-                padding: const EdgeInsets.symmetric(vertical: 12),
+                minimumSize: const Size.fromHeight(48),
               ),
               child: const Text('Done'),
             ),
@@ -951,6 +1733,15 @@ class _ReceiptSheet extends StatelessWidget {
       ),
     );
   }
+}
+
+Color _statusColor(ExpiryStatus status) {
+  return switch (status) {
+    ExpiryStatus.expired => AppColors.crimson,
+    ExpiryStatus.expiringSoon => AppColors.amber,
+    ExpiryStatus.safe => AppColors.success,
+    ExpiryStatus.noExpiry => AppColors.muted,
+  };
 }
 
 String _two(int value) => value.toString().padLeft(2, '0');

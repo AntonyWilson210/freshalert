@@ -27,8 +27,8 @@ class InventoryState extends ChangeNotifier {
     InventoryRepository? inventoryRepository,
     BillRepository? billRepository,
     String? initialUid,
-  })  : _inventoryRepository = inventoryRepository ?? InventoryRepository(),
-        _billRepository = billRepository ?? BillRepository() {
+  }) : _inventoryRepository = inventoryRepository ?? InventoryRepository(),
+       _billRepository = billRepository ?? BillRepository() {
     if (initialUid != null && initialUid.isNotEmpty) {
       loadForUser(initialUid);
     }
@@ -50,24 +50,33 @@ class InventoryState extends ChangeNotifier {
   int get itemCount => _items.length;
 
   int get expiredCount => _items
-      .where((item) =>
-          ExpiryCalculator.getStatus(item.expiryDate) == ExpiryStatus.expired)
+      .where(
+        (item) =>
+            ExpiryCalculator.getStatus(item.expiryDate) == ExpiryStatus.expired,
+      )
       .fold(0, (sum, item) => sum + item.quantity);
 
   int get expiringSoonCount => _items
-      .where((item) =>
-          ExpiryCalculator.getStatus(item.expiryDate) ==
-          ExpiryStatus.expiringSoon)
+      .where(
+        (item) =>
+            ExpiryCalculator.getStatus(item.expiryDate) ==
+            ExpiryStatus.expiringSoon,
+      )
       .fold(0, (sum, item) => sum + item.quantity);
 
   int get safeCount => _items
-      .where((item) =>
-          ExpiryCalculator.getStatus(item.expiryDate) == ExpiryStatus.safe)
+      .where(
+        (item) =>
+            ExpiryCalculator.getStatus(item.expiryDate) == ExpiryStatus.safe,
+      )
       .fold(0, (sum, item) => sum + item.quantity);
 
   int get noExpiryCount => _items
-      .where((item) =>
-          ExpiryCalculator.getStatus(item.expiryDate) == ExpiryStatus.noExpiry)
+      .where(
+        (item) =>
+            ExpiryCalculator.getStatus(item.expiryDate) ==
+            ExpiryStatus.noExpiry,
+      )
       .fold(0, (sum, item) => sum + item.quantity);
 
   /// Filtered items based on search query and status filter
@@ -106,31 +115,35 @@ class InventoryState extends ChangeNotifier {
     _isLoading = true;
     notifyListeners();
 
-    _subscription = _inventoryRepository.streamItems(uid).listen(
-      (items) {
-        _items = items;
-        _isLoading = false;
-        _errorMessage = null;
-        notifyListeners();
-        NotificationService.instance.syncExpiryAlerts(items);
-      },
-      onError: (e) {
-        _isLoading = false;
-        _errorMessage = e.toString();
-        notifyListeners();
-      },
-    );
+    _subscription = _inventoryRepository
+        .streamItems(uid)
+        .listen(
+          (items) {
+            _items = items;
+            _isLoading = false;
+            _errorMessage = null;
+            notifyListeners();
+            NotificationService.instance.syncExpiryAlerts(items);
+          },
+          onError: (e) {
+            _isLoading = false;
+            _errorMessage = e.toString();
+            notifyListeners();
+          },
+        );
 
-    _billSubscription = _billRepository.streamBills(uid).listen(
-      (bills) {
-        _bills = bills;
-        notifyListeners();
-      },
-      onError: (e) {
-        _errorMessage = e.toString();
-        notifyListeners();
-      },
-    );
+    _billSubscription = _billRepository
+        .streamBills(uid)
+        .listen(
+          (bills) {
+            _bills = bills;
+            notifyListeners();
+          },
+          onError: (e) {
+            _errorMessage = e.toString();
+            notifyListeners();
+          },
+        );
   }
 
   void clearSubscription() {
@@ -159,9 +172,13 @@ class InventoryState extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> addItem(String uid, InventoryItem item) async {
+  Future<void> addItem(
+    String uid,
+    InventoryItem item, {
+    double unitPrice = 0.0,
+  }) async {
     try {
-      await _inventoryRepository.addItem(uid, item);
+      await _inventoryRepository.addItem(uid, item, unitPrice: unitPrice);
     } catch (e) {
       _errorMessage = e.toString();
       notifyListeners();
@@ -218,10 +235,7 @@ class InventoryState extends ChangeNotifier {
         uid: uid,
         items: cartItems,
       );
-      _bills = [
-        bill,
-        ..._bills.where((existing) => existing.id != bill.id),
-      ];
+      _bills = [bill, ..._bills.where((existing) => existing.id != bill.id)];
       notifyListeners();
       return bill;
     } catch (e) {

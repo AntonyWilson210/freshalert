@@ -99,13 +99,15 @@ class BillRecord {
     final rawItems = map['items'];
     final items = rawItems is List
         ? rawItems
-            .whereType<Map>()
-            .map((item) => BillItem.fromMap(Map<String, dynamic>.from(item)))
-            .toList()
+              .whereType<Map>()
+              .map((item) => BillItem.fromMap(Map<String, dynamic>.from(item)))
+              .toList()
         : <BillItem>[];
 
-    final computedTotal =
-        items.fold<double>(0, (sum, item) => sum + item.lineTotal);
+    final computedTotal = items.fold<double>(
+      0,
+      (sum, item) => sum + item.lineTotal,
+    );
 
     return BillRecord(
       id: docId ?? map['id']?.toString() ?? '',

@@ -5,7 +5,7 @@ class InventoryRepository {
   final FirebaseFirestore _firestore;
 
   InventoryRepository({FirebaseFirestore? firestore})
-      : _firestore = firestore ?? FirebaseFirestore.instance;
+    : _firestore = firestore ?? FirebaseFirestore.instance;
 
   CollectionReference<Map<String, dynamic>> _itemsCollection(String uid) {
     return _firestore.collection('items').doc(uid).collection('items');
@@ -48,22 +48,35 @@ class InventoryRepository {
     }
   }
 
-  /// Add an inventory item
-  Future<String> addItem(String uid, InventoryItem item) async {
+  /// Add an inventory item.
+  ///
+  /// [unitPrice] defaults to `0.0`. When a positive price is supplied it
+  /// overrides the item's own price, so callers can pass the freshly parsed
+  /// value without rebuilding the whole item.
+  Future<String> addItem(
+    String uid,
+    InventoryItem item, {
+    double unitPrice = 0.0,
+  }) async {
     final docRef = item.id.isNotEmpty
         ? _itemsCollection(uid).doc(item.id)
         : _itemsCollection(uid).doc();
 
-    final data = item.copyWith(id: docRef.id).toMap();
+    final pricedItem = unitPrice > 0
+        ? item.copyWith(unitPrice: unitPrice)
+        : item;
+    final data = pricedItem.copyWith(id: docRef.id).toMap();
     await docRef.set(data, SetOptions(merge: true));
     return docRef.id;
   }
 
   /// Update item quantity
-  Future<void> updateQuantity(String uid, String itemId, int newQuantity) async {
-    await _itemsCollection(uid).doc(itemId).update({
-      'quantity': newQuantity,
-    });
+  Future<void> updateQuantity(
+    String uid,
+    String itemId,
+    int newQuantity,
+  ) async {
+    await _itemsCollection(uid).doc(itemId).update({'quantity': newQuantity});
   }
 
   /// Delete an inventory item

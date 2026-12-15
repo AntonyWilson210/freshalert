@@ -1,9 +1,4 @@
-enum ExpiryStatus {
-  expired,
-  expiringSoon,
-  safe,
-  noExpiry,
-}
+enum ExpiryStatus { expired, expiringSoon, safe, noExpiry }
 
 class ExpiryCalculator {
   /// Calculates the effective expiry date.
@@ -30,7 +25,10 @@ class ExpiryCalculator {
 
   /// Returns the number of days remaining until expiry relative to [referenceDate].
   /// Returns null if [expiryDate] is null.
-  static int? getDaysRemaining(DateTime? expiryDate, {DateTime? referenceDate}) {
+  static int? getDaysRemaining(
+    DateTime? expiryDate, {
+    DateTime? referenceDate,
+  }) {
     if (expiryDate == null) return null;
     final now = _dateOnly(referenceDate ?? DateTime.now());
     final expiry = _dateOnly(expiryDate);
@@ -42,12 +40,18 @@ class ExpiryCalculator {
   /// - [ExpiryStatus.expired] if expiryDate is in the past (daysRemaining < 0).
   /// - [ExpiryStatus.expiringSoon] if daysRemaining is between 0 and 7 (inclusive).
   /// - [ExpiryStatus.safe] if daysRemaining > 7.
-  static ExpiryStatus getStatus(DateTime? expiryDate, {DateTime? referenceDate}) {
+  static ExpiryStatus getStatus(
+    DateTime? expiryDate, {
+    DateTime? referenceDate,
+  }) {
     if (expiryDate == null) {
       return ExpiryStatus.noExpiry;
     }
 
-    final daysRemaining = getDaysRemaining(expiryDate, referenceDate: referenceDate);
+    final daysRemaining = getDaysRemaining(
+      expiryDate,
+      referenceDate: referenceDate,
+    );
     if (daysRemaining == null) {
       return ExpiryStatus.noExpiry;
     }

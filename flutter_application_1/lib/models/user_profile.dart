@@ -16,7 +16,9 @@ class UserProfile {
   static DateTime _parseDate(dynamic value) {
     if (value is DateTime) return value;
     try {
-      if (value != null && (value.runtimeType.toString() == 'Timestamp' || value.toString().contains('Timestamp'))) {
+      if (value != null &&
+          (value.runtimeType.toString() == 'Timestamp' ||
+              value.toString().contains('Timestamp'))) {
         return (value as dynamic).toDate();
       }
     } catch (_) {}

@@ -77,7 +77,9 @@ class Bill {
   static DateTime _parseDate(dynamic value) {
     if (value is DateTime) return value;
     try {
-      if (value != null && (value.runtimeType.toString() == 'Timestamp' || value.toString().contains('Timestamp'))) {
+      if (value != null &&
+          (value.runtimeType.toString() == 'Timestamp' ||
+              value.toString().contains('Timestamp'))) {
         return (value as dynamic).toDate();
       }
     } catch (_) {}
@@ -147,6 +149,12 @@ class Bill {
 
   @override
   int get hashCode {
-    return Object.hash(id, customerEmail, totalAmount, purchasedAt, Object.hashAll(items));
+    return Object.hash(
+      id,
+      customerEmail,
+      totalAmount,
+      purchasedAt,
+      Object.hashAll(items),
+    );
   }
 }

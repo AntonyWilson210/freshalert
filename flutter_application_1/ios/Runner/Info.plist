@@ -22,6 +22,10 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>NSCameraUsageDescription</key>
+	<string>FreshAlert uses the camera to scan product barcodes for inventory and billing.</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>FreshAlert lets you choose a photo so it can read a barcode when the camera cannot focus close enough.</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

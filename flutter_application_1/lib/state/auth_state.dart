@@ -12,7 +12,7 @@ class AuthState extends ChangeNotifier {
   String? _errorMessage;
 
   AuthState({AuthService? authService})
-      : _authService = authService ?? AuthService() {
+    : _authService = authService ?? AuthService() {
     _currentUser = _authService.currentUser;
     _init();
   }

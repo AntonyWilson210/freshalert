@@ -40,31 +40,34 @@ void main() {
       expect(picked?.id, 'earlier');
     });
 
-    test('skips a fully reserved earliest batch and moves to the next FEFO', () {
-      final items = [
-        _item(
-          id: 'earliest',
-          barcode: '111',
-          quantity: 2,
-          expiryDate: DateTime(2026, 7, 1),
-        ),
-        _item(
-          id: 'second',
-          barcode: '111',
-          quantity: 4,
-          expiryDate: DateTime(2026, 9, 1),
-        ),
-      ];
+    test(
+      'skips a fully reserved earliest batch and moves to the next FEFO',
+      () {
+        final items = [
+          _item(
+            id: 'earliest',
+            barcode: '111',
+            quantity: 2,
+            expiryDate: DateTime(2026, 7, 1),
+          ),
+          _item(
+            id: 'second',
+            barcode: '111',
+            quantity: 4,
+            expiryDate: DateTime(2026, 9, 1),
+          ),
+        ];
 
-      final picked = FefoSelector.pickBatch(
-        items: items,
-        barcode: '111',
-        reserved: {'earliest': 2},
-        referenceDate: reference,
-      );
+        final picked = FefoSelector.pickBatch(
+          items: items,
+          barcode: '111',
+          reserved: {'earliest': 2},
+          referenceDate: reference,
+        );
 
-      expect(picked?.id, 'second');
-    });
+        expect(picked?.id, 'second');
+      },
+    );
 
     test('never picks expired stock', () {
       final items = [
@@ -124,10 +127,7 @@ void main() {
       final item = _item(id: 'a', barcode: '555', quantity: 5);
 
       expect(FefoSelector.availableStock(item), 5);
-      expect(
-        FefoSelector.availableStock(item, reserved: {'a': 2}),
-        3,
-      );
+      expect(FefoSelector.availableStock(item, reserved: {'a': 2}), 3);
     });
   });
 }

@@ -8,12 +8,16 @@ import 'package:flutter_application_1/state/scan_state.dart';
 import 'package:flutter_application_1/services/notification_service.dart';
 import 'package:flutter_application_1/ui/auth/login_screen.dart';
 import 'package:flutter_application_1/ui/dashboard/dashboard_screen.dart';
+import 'package:flutter_application_1/ui/theme/app_theme.dart';
+
+export 'package:flutter_application_1/ui/theme/app_theme.dart' show AppColors;
+
+/// Shared Material 3 theme for every screen of the app.
+ThemeData freshAlertTheme() => buildFreshAlertTheme();
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Firebase.initializeApp(
-    options: DefaultFirebaseOptions.currentPlatform,
-  );
+  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
   await NotificationService.instance.initialize();
   NotificationService.instance.requestPermission();
   runApp(const FreshAlertApp());
@@ -36,11 +40,9 @@ class FreshAlertApp extends StatelessWidget {
         ChangeNotifierProvider(create: (_) => InventoryState()),
       ],
       child: MaterialApp(
-        title: 'FreshAlert - Inventory & Expiry Tracking',
-        theme: ThemeData(
-          colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
-          useMaterial3: true,
-        ),
+        title: 'FreshAlert — Inventory & Billing',
+        debugShowCheckedModeBanner: false,
+        theme: freshAlertTheme(),
         home: const AuthWrapper(),
       ),
     );

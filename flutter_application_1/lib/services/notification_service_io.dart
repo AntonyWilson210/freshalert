@@ -34,8 +34,9 @@ class NotificationService {
   Future<void> initialize() async {
     if (kIsWeb || _initialized) return;
     try {
-      const androidSettings =
-          AndroidInitializationSettings('@mipmap/ic_launcher');
+      const androidSettings = AndroidInitializationSettings(
+        '@mipmap/ic_launcher',
+      );
       // Permission is requested explicitly later via [requestPermission], so
       // initialization itself stays silent.
       const darwinSettings = DarwinInitializationSettings(
@@ -57,8 +58,10 @@ class NotificationService {
   }
 
   Future<void> _createAndroidChannel() async {
-    final android = _plugin.resolvePlatformSpecificImplementation<
-        AndroidFlutterLocalNotificationsPlugin>();
+    final android = _plugin
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >();
     if (android == null) return;
     const channel = AndroidNotificationChannel(
       _channelId,
@@ -80,8 +83,10 @@ class NotificationService {
     if (!_initialized) return false;
 
     try {
-      final android = _plugin.resolvePlatformSpecificImplementation<
-          AndroidFlutterLocalNotificationsPlugin>();
+      final android = _plugin
+          .resolvePlatformSpecificImplementation<
+            AndroidFlutterLocalNotificationsPlugin
+          >();
       if (android != null) {
         _permissionGranted =
             await android.requestNotificationsPermission() ?? false;
@@ -90,9 +95,11 @@ class NotificationService {
 
       final ios = _plugin
           .resolvePlatformSpecificImplementation<
-              IOSFlutterLocalNotificationsPlugin>();
+            IOSFlutterLocalNotificationsPlugin
+          >();
       if (ios != null) {
-        _permissionGranted = await ios.requestPermissions(
+        _permissionGranted =
+            await ios.requestPermissions(
               alert: true,
               badge: true,
               sound: true,
@@ -103,9 +110,11 @@ class NotificationService {
 
       final macos = _plugin
           .resolvePlatformSpecificImplementation<
-              MacOSFlutterLocalNotificationsPlugin>();
+            MacOSFlutterLocalNotificationsPlugin
+          >();
       if (macos != null) {
-        _permissionGranted = await macos.requestPermissions(
+        _permissionGranted =
+            await macos.requestPermissions(
               alert: true,
               badge: true,
               sound: true,
