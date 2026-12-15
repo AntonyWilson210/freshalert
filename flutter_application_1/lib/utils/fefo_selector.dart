@@ -3,18 +3,31 @@ import 'package:flutter_application_1/utils/expiry_calculator.dart';
 
 /// First-Expired, First-Out batch selection.
 class FefoSelector {
+  static String normalizeBarcode(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return '';
+    final stripped = trimmed.replaceFirst(RegExp(r'^0+'), '');
+    return stripped.isEmpty ? trimmed : stripped;
+  }
+
+  static bool barcodesMatch(String a, String b) {
+    final na = normalizeBarcode(a);
+    final nb = normalizeBarcode(b);
+    return na.isNotEmpty && na == nb;
+  }
+
   static InventoryItem? pickBatch({
     required List<InventoryItem> items,
     required String barcode,
     Map<String, int> reserved = const {},
     DateTime? referenceDate,
   }) {
-    final target = barcode.trim();
+    final target = normalizeBarcode(barcode);
     if (target.isEmpty) return null;
 
     final now = referenceDate ?? DateTime.now();
     final candidates = items.where((item) {
-      if (item.barcode.trim() != target) return false;
+      if (!barcodesMatch(item.barcode, target)) return false;
 
       final reservedQty = reserved[item.id] ?? 0;
       if (item.quantity - reservedQty <= 0) return false;

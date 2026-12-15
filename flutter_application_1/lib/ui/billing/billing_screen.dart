@@ -10,6 +10,7 @@ import 'package:flutter_application_1/repositories/product_repository.dart';
 import 'package:flutter_application_1/services/remote_scan_bridge.dart';
 import 'package:flutter_application_1/state/inventory_state.dart';
 import 'package:flutter_application_1/state/scan_state.dart';
+import 'package:flutter_application_1/ui/scanner/add_item_sheet.dart';
 import 'package:flutter_application_1/ui/scanner/scanner_screen.dart';
 import 'package:flutter_application_1/ui/theme/app_theme.dart';
 import 'package:flutter_application_1/utils/expiry_calculator.dart';
@@ -134,9 +135,8 @@ class _BillingScreenState extends State<BillingScreen> {
 
   /// The cart row for a product barcode, if it is already on the bill.
   _CartLine? _findCartLineByBarcode(String barcode) {
-    final target = barcode.trim();
     for (final line in _cart) {
-      if (line.batch.barcode.trim() == target) return line;
+      if (FefoSelector.barcodesMatch(line.batch.barcode, barcode)) return line;
     }
     return null;
   }
@@ -210,12 +210,49 @@ class _BillingScreenState extends State<BillingScreen> {
 
     final batch = _pickFefoBatch(trimmed);
     if (batch == null) {
-      _showMessage(
-        existing != null
-            ? 'All available ${existing.batch.name} stock is already on the bill.'
-            : 'Barcode $trimmed not found in stock',
-        isError: true,
+      if (existing != null) {
+        _showMessage(
+          'All available ${existing.batch.name} stock is already on the bill.',
+          isError: true,
+        );
+        return;
+      }
+
+      // Check if the product exists in inventory with 0 stock or expired date
+      final anyMatch = context.read<InventoryState>().items.where(
+        (item) => FefoSelector.barcodesMatch(item.barcode, trimmed),
       );
+      if (anyMatch.isNotEmpty) {
+        final item = anyMatch.first;
+        final isExpired =
+            ExpiryCalculator.getStatus(item.expiryDate) == ExpiryStatus.expired;
+        _showMessage(
+          isExpired
+              ? '${item.name} is expired and cannot be billed.'
+              : '${item.name} is out of stock (0 qty).',
+          isError: true,
+        );
+        return;
+      }
+
+      // Unknown barcode: open AddItemSheet right here, then auto-add to bill if saved.
+      final added = await showModalBottomSheet<bool>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        backgroundColor: Colors.transparent,
+        builder: (_) => AddItemSheet(
+          uid: widget.uid,
+          initialBarcode: trimmed,
+          scanState: context.read<ScanState>(),
+        ),
+      );
+      if (added == true && mounted) {
+        final newBatch = _pickFefoBatch(trimmed);
+        if (newBatch != null) {
+          await _addBatch(newBatch);
+        }
+      }
       return;
     }
 
@@ -230,19 +267,9 @@ class _BillingScreenState extends State<BillingScreen> {
   }
 
   /// A barcode arrived from a paired phone "scanner gun": send it through the
-  /// regular FEFO cart path and confirm with a subtle toast.
+  /// regular FEFO cart path without clobbering any out-of-stock/expired toast.
   Future<void> _handleRemoteScan(String barcode) async {
-    final name = _productNameFor(barcode);
     await _handleBarcode(barcode);
-    if (mounted) _showMessage('Scanned from phone: $name');
-  }
-
-  String _productNameFor(String barcode) {
-    final target = barcode.trim();
-    for (final item in context.read<InventoryState>().items) {
-      if (item.barcode.trim() == target) return item.name;
-    }
-    return target;
   }
 
   Future<void> _addBatch(InventoryItem batch) async {
